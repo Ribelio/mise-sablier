@@ -99,8 +99,8 @@ version in `status` is the number of containers, such as `1 container`.
 
 ## Platforms and tested versions
 
-Linux and macOS (`os = ["linux", "macos"]`). Tested on Linux only, with mise 2026.12.6 and
-Docker Compose 5.8.0.
+Linux (`os = ["linux"]`), tested with mise 2026.12.6 and Docker Compose 5.8.0. CI runs the
+suite on Ubuntu for every push, and against the published tag for every release.
 
 ## External programs it runs
 
@@ -113,6 +113,7 @@ Docker Compose 5.8.0.
 mise install        # stylua, selene
 mise run test       # isolated mise against a fake docker and fnox; needs jq
 mise run check      # lua-language-server, selene, stylua, then the tests; needs hk 2.2+ on PATH
+SABLIER_PLUGIN_URL='https://github.com/Ribelio/mise-sablier#v0.1.0' test/run.sh   # a release, not the tree
 ```
 
 The tests never touch your real docker. See `AGENTS.md`.

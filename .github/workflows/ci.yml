@@ -1,0 +1,32 @@
+# The checks mise's "Publishing plugins" asks for, on every OS the README lists (Linux):
+# the isolated suite on every push, and against the published tag itself on every release.
+name: ci
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+      # hk and lua-language-server come from the developer's global tools (AGENTS.md).
+      - run: mise use -g hk@2.2.0 lua-language-server@3.19.2
+      - run: mise run check
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
+      - name: Suite against the published tag, not the checkout
+        run: SABLIER_PLUGIN_URL="https://github.com/${GITHUB_REPOSITORY}#${GITHUB_REF_NAME}" test/run.sh

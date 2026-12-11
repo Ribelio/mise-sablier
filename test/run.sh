@@ -77,7 +77,13 @@ setup() {
   eq "$(command -v docker)" "$c/fakebin/docker" "the fake docker must shadow the real one"
   eq "$(command -v fnox)" "$c/fakebin/fnox" "the fake fnox must shadow the real one"
   cd "$PROJECT" || die "no project dir"
-  mise plugins link sablier "$root" >/dev/null 2>&1 || die "mise plugins link failed"
+  # SABLIER_PLUGIN_URL tests a published revision (mise's "Test the published revision"):
+  # a link would also carry uncommitted and ignored files that a release does not contain.
+  if [ -n "${SABLIER_PLUGIN_URL:-}" ]; then
+    mise plugins install package:sablier "$SABLIER_PLUGIN_URL" >/dev/null 2>&1 || die "mise plugins install $SABLIER_PLUGIN_URL failed"
+  else
+    mise plugins link sablier "$root" >/dev/null 2>&1 || die "mise plugins link failed"
+  fi
 }
 
 # Run mise, capturing stdout+stderr in $out and the exit status in $rc.
@@ -132,6 +138,17 @@ case_missing_group_is_created_stopped() {
   m bootstrap packages status
   has "$out" "2 containers"
   lacks "$out" "missing"
+  finish
+}
+
+# Naming one package on the command line touches only that group.
+case_subset_on_the_command_line() {
+  stack
+  config college household
+  m bootstrap packages apply sablier:college
+  eq "$rc" 0
+  eq "$(mutating_calls)" "$PROJECT| docker compose up --no-start --no-deps anki quiz"
+  eq "$(containers)" $'study-anki-1 created college\nstudy-quiz-1 created college' "household left alone"
   finish
 }
 

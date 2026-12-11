@@ -2,4 +2,5 @@
 # fnox runs only for a stack with a fnox.toml, but the contract wants every program a hook may run.
 requires = ["docker", "fnox"]
 supports_version_pins = false
-os = ["linux", "macos"]
+# Only where the isolated suite has run (mise's publishing checklist).
+os = ["linux"]
