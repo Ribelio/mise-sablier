@@ -11,7 +11,8 @@ Installed as `sablier`; packages are `"sablier:<group>"`. A group is installed w
 labelled `sablier.enable=true` and `sablier.group=<group>` exists, running or not.
 
 - `hooks/` the four package hooks; `lib/sablier_project.lua` finds the compose project (from
-  mise's working directory up), `lib/sablier_docker.lua` runs docker.
+  mise's working directory up), `lib/sablier_docker.lua` runs docker, `lib/sablier_group.lua`
+  compares a group's services with its containers (pure).
 - `types/` LuaCATS types, copied verbatim from mise-omp.
 - `mise.toml` pins stylua and selene (hk comes from the global tools). `mise.lock` is committed.
 

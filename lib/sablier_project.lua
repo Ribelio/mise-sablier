@@ -38,4 +38,16 @@ function M.find_dir(start)
     end
 end
 
+---The project directory for a hook that changes containers; fails with the fix when there is none.
+---@return string
+function M.require_dir()
+    local cwd = M.cwd()
+    local dir = M.find_dir(cwd)
+    if not dir then
+        local fix = "run mise in the stack directory whose compose file defines the group"
+        error("no compose file in " .. cwd .. " or above it; " .. fix, 0)
+    end
+    return dir
+end
+
 return M

@@ -3,6 +3,8 @@
 # containers; every call is appended to $DOCKER_FAKE_LOG as "<cwd>| docker <args>", written
 # "<cwd>| fnox docker <args>" when it runs under the fake fnox. It knows only the calls the
 # plugin may make and exits 2 on anything else.
+# DOCKER_FAKE_WAKE=<name> starts that container right after a project listing, the way Sablier
+# could between the plugin's look and its action. DOCKER_FAKE_FAIL_UP=1 fails `compose up`.
 set -u
 state=${DOCKER_FAKE_STATE:?DOCKER_FAKE_STATE not set}
 log=${DOCKER_FAKE_LOG:?DOCKER_FAKE_LOG not set}
@@ -16,7 +18,7 @@ mutate() {
   local tmp
   tmp=$(mktemp "$state.XXXXXX") && jq "$@" "$state" >"$tmp" && mv "$tmp" "$state"
 }
-exists() { jq -e --arg n "$1" '.containers[] | select(.name == $n)' "$state" >/dev/null; }
+container() { jq -e --arg n "$1" '.containers[] | select(.name == $n)' "$state"; }
 
 # The tests write compose.yml as JSON, which is valid YAML, already in `config --format json` shape.
 load_compose() {
@@ -26,38 +28,49 @@ load_compose() {
     die "error while interpolating services: required variable SECRET is missing a value"
   fi
 }
+# A service's config hash: changes whenever its definition does, as compose's does.
+service_hash() { jq -c --arg s "$1" '.services[$s]' compose.yml | sha256sum | cut -c1-16; }
 
 case $* in
 'ps -a --filter label=sablier.enable=true --format {{.Label "sablier.group"}}')
   jq -r '.containers[] | select(.labels["sablier.enable"] == "true") | .labels["sablier.group"] // ""' "$state"
   ;;
-'ps -a --filter label=sablier.enable=true --filter label=sablier.group='*' --format {{.Names}}')
-  group=${6#label=sablier.group=}
-  jq -r --arg g "$group" \
-    '.containers[] | select(.labels["sablier.enable"] == "true" and .labels["sablier.group"] == $g) | .name' "$state"
+'ps -a --filter label=com.docker.compose.project='*' --filter label=com.docker.compose.oneoff=False --format {{.Names}}|{{.State}}|{{.Label "com.docker.compose.service"}}|{{.Label "com.docker.compose.config-hash"}}')
+  jq -r --arg p "${4#label=com.docker.compose.project=}" \
+    '.containers[] | select(.project == $p) | "\(.name)|\(.state)|\(.service)|\(.hash)"' "$state"
+  [ -z "${DOCKER_FAKE_WAKE:-}" ] || mutate --arg n "$DOCKER_FAKE_WAKE" '.containers |= map(if .name == $n then .state = "running" else . end)'
   ;;
-'stop '*)
-  shift
-  for n in "$@"; do
-    exists "$n" || die "Error response from daemon: No such container: $n"
-    mutate --arg n "$n" '.containers |= map(if .name == $n then .state = "exited" else . end)'
-    echo "$n"
-  done
+'ps -a --filter label=sablier.enable=true --filter label=sablier.group='*' --format {{.Names}}|{{.State}}')
+  jq -r --arg g "${6#label=sablier.group=}" \
+    '.containers[] | select(.labels["sablier.enable"] == "true" and .labels["sablier.group"] == $g) | "\(.name)|\(.state)"' "$state"
+  ;;
+'inspect --format {{.State.Status}} '*)
+  container "$4" >/dev/null || die "Error: No such object: $4"
+  jq -r --arg n "$4" '.containers[] | select(.name == $n) | .state' "$state"
   ;;
 'rm '*)
   shift
+  failed=0
   for n in "$@"; do
-    exists "$n" || die "Error response from daemon: No such container: $n"
-    jq -e --arg n "$n" '.containers[] | select(.name == $n and .state == "running")' "$state" >/dev/null &&
-      die "Error response from daemon: cannot remove container $n: container is running"
-    mutate --arg n "$n" '.containers |= map(select(.name != $n))'
-    echo "$n"
+    if ! container "$n" >/dev/null; then
+      echo "Error response from daemon: No such container: $n" >&2 && failed=1
+    elif [ "$(jq -r --arg n "$n" '.containers[] | select(.name == $n) | .state' "$state")" = running ]; then
+      echo "Error response from daemon: cannot remove container $n: container is running" >&2 && failed=1
+    else
+      mutate --arg n "$n" '.containers |= map(select(.name != $n))'
+      echo "$n"
+    fi
   done
+  exit $failed
   ;;
 'compose config --format json')
   load_compose
   echo 'WARN[0000] a warning on stderr, as real compose prints' >&2
   cat compose.yml
+  ;;
+'compose config --hash *')
+  load_compose
+  for s in $(jq -r '.services | keys[]' compose.yml); do echo "$s $(service_hash "$s")"; done
   ;;
 'compose up --no-start --no-deps '*)
   load_compose
@@ -66,9 +79,16 @@ case $* in
   project=$(jq -r '.name' compose.yml)
   for s in "$@"; do
     jq -e --arg s "$s" '.services[$s]' compose.yml >/dev/null || die "no such service: $s"
-    exists "$project-$s-1" && continue
-    mutate --arg n "$project-$s-1" --argjson l "$(jq --arg s "$s" '.services[$s].labels // {}' compose.yml)" \
-      '.containers += [{name: $n, labels: $l, state: "created"}]'
+    n="$project-$s-1" h=$(service_hash "$s")
+    # Converge as compose does: create a missing container, recreate (stopped) one whose config
+    # changed, leave a current one alone. Recreating a running container stops it.
+    if container "$n" >/dev/null; then
+      [ "$(jq -r --arg n "$n" '.containers[] | select(.name == $n) | .hash' "$state")" = "$h" ] && continue
+      mutate --arg n "$n" '.containers |= map(select(.name != $n))'
+    fi
+    mutate --arg n "$n" --arg p "$project" --arg s "$s" --arg h "$h" \
+      --argjson l "$(jq --arg s "$s" '.services[$s].labels // {}' compose.yml)" \
+      '.containers += [{name: $n, project: $p, service: $s, hash: $h, labels: $l, state: "created"}]'
   done
   ;;
 *) die "fake docker: unsupported: $*" 2 ;;

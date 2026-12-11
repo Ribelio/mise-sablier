@@ -22,17 +22,30 @@ lacks() { case $1 in *"$2"*) die "did not expect '$2' in:"$'\n'"$1" ;; *) ;; esa
 eq() { [ "$1" = "$2" ] || die "expected '$2', got '$1'${3:+ ($3)}"; }
 
 calls() { cat "$DOCKER_FAKE_LOG" 2>/dev/null || true; }
-# Every call that is not a read: `docker ps` and `docker compose config`.
-mutating_calls() { calls | grep -v -e '| docker ps ' -e '| \(fnox \)\?docker compose config ' || true; }
+# Every call that is not a read: `docker ps`, `docker inspect` and `docker compose config`.
+mutating_calls() { calls | grep -v -e '| docker ps ' -e '| docker inspect ' -e '| \(fnox \)\?docker compose config ' || true; }
+# The same, without the working directory.
+mutations() { mutating_calls | sed 's/^[^|]*| //'; }
 # name, state and group of every container, sorted.
 containers() { jq -r '.containers[] | "\(.name) \(.state) \(.labels["sablier.group"] // "-")"' "$DOCKER_FAKE_STATE" | sort; }
-# add_container NAME GROUP STATE: a container that exists already (GROUP - for none).
+fake_jq() { jq "$@" "$DOCKER_FAKE_STATE" >"$DOCKER_FAKE_STATE.new" && mv "$DOCKER_FAKE_STATE.new" "$DOCKER_FAKE_STATE"; }
+# add_container NAME PROJECT GROUP STATE: a container of another project (GROUP - for none).
 add_container() {
-  jq --arg n "$1" --arg g "$2" --arg s "$3" \
-    '.containers += [{name: $n, state: $s, labels: (if $g == "-" then {} else {"sablier.enable": "true", "sablier.group": $g} end)}]' \
-    "$DOCKER_FAKE_STATE" >"$DOCKER_FAKE_STATE.new" && mv "$DOCKER_FAKE_STATE.new" "$DOCKER_FAKE_STATE"
+  fake_jq --arg n "$1" --arg p "$2" --arg g "$3" --arg s "$4" \
+    '.containers += [{name: $n, project: $p, service: $n, hash: "h", state: $s,
+      labels: (if $g == "-" then {} else {"sablier.enable": "true", "sablier.group": $g} end)}]'
 }
-set_state() { jq --arg n "$1" --arg s "$2" '.containers |= map(if .name == $n then .state = $s else . end)' "$DOCKER_FAKE_STATE" >"$DOCKER_FAKE_STATE.new" && mv "$DOCKER_FAKE_STATE.new" "$DOCKER_FAKE_STATE"; }
+set_state() { fake_jq --arg n "$1" --arg s "$2" '.containers |= map(if .name == $n then .state = $s else . end)'; }
+# create SERVICE...: containers of the study stack made by hand, before mise; leaves no call logged.
+create() {
+  (cd "$PROJECT" && docker compose up --no-start --no-deps "$@" >/dev/null) || die "could not create $*"
+  : >"$DOCKER_FAKE_LOG"
+}
+# edit SERVICE: change the service's compose definition, so its container is stale.
+edit() {
+  jq --arg s "$1" '.services[$s].environment = {"EDITED": "1"}' "$PROJECT/compose.yml" >"$PROJECT/compose.new" &&
+    mv "$PROJECT/compose.new" "$PROJECT/compose.yml"
+}
 
 # config GROUP... : write mise.toml declaring each group as "latest".
 config() {
@@ -72,7 +85,7 @@ setup() {
   # If a real docker were reached anyway, it would find no daemon.
   export DOCKER_HOST="unix://$c/no-docker.sock"
   export DOCKER_FAKE_STATE="$c/docker-state.json" DOCKER_FAKE_LOG="$c/docker-calls.log"
-  unset DOCKER_FAKE_FAIL_UP DOCKER_CONTEXT
+  unset DOCKER_FAKE_FAIL_UP DOCKER_FAKE_WAKE DOCKER_CONTEXT
   echo '{"containers": []}' >"$DOCKER_FAKE_STATE"
   eq "$(command -v docker)" "$c/fakebin/docker" "the fake docker must shadow the real one"
   eq "$(command -v fnox)" "$c/fakebin/fnox" "the fake fnox must shadow the real one"
@@ -111,16 +124,17 @@ case_empty_config() {
 
 case_installed_group_is_left_alone() {
   stack
-  add_container study-anki-1 college exited
+  create anki quiz
+  set_state study-anki-1 exited
   config college
   m bootstrap packages status
   eq "$rc" 0
-  has "$out" "1 container"
+  has "$out" "2/2 containers"
   has "$out" "installed"
   m bootstrap packages apply
   eq "$rc" 0
   eq "$(mutating_calls)" ""
-  eq "$(containers)" "study-anki-1 exited college" "never started"
+  eq "$(containers)" $'study-anki-1 exited college\nstudy-quiz-1 created college' "never started"
   finish
 }
 
@@ -136,12 +150,104 @@ case_missing_group_is_created_stopped() {
   eq "$(mutating_calls)" "$PROJECT| docker compose up --no-start --no-deps anki quiz"
   eq "$(containers)" $'study-anki-1 created college\nstudy-quiz-1 created college' "only the group, none started"
   m bootstrap packages status
-  has "$out" "2 containers"
+  has "$out" "2/2 containers"
   lacks "$out" "missing"
   finish
 }
 
-# Naming one package on the command line touches only that group.
+# One of two services has a container: the group is missing, and apply creates only the other.
+case_partial_group_creates_only_the_missing_service() {
+  stack
+  create anki
+  set_state study-anki-1 running # Sablier is serving it
+  config college
+  m bootstrap packages status
+  eq "$rc" 0
+  has "$out" "1/2 containers"
+  has "$out" "missing"
+  m bootstrap packages apply
+  eq "$rc" 0
+  eq "$(mutations)" "docker compose up --no-start --no-deps quiz"
+  eq "$(containers)" $'study-anki-1 running college\nstudy-quiz-1 created college' "anki untouched"
+  finish
+}
+
+# A group of the same name in another compose project says nothing about this stack's.
+case_same_group_in_another_project_does_not_count() {
+  stack
+  add_container other-anki-1 other college running
+  config college
+  m bootstrap packages status
+  eq "$rc" 0
+  has "$out" "missing"
+  lacks "$out" "installed"
+  m bootstrap packages apply
+  eq "$rc" 0
+  eq "$(mutations)" "docker compose up --no-start --no-deps anki quiz"
+  eq "$(containers)" $'other-anki-1 running college\nstudy-anki-1 created college\nstudy-quiz-1 created college'
+  finish
+}
+
+case_stale_container_is_shown_and_upgraded() {
+  stack
+  create anki quiz
+  edit anki
+  config college
+  m bootstrap packages status
+  eq "$rc" 0
+  has "$out" "2/2 containers, 1 stale"
+  has "$out" "installed"
+  m bootstrap packages apply
+  eq "$rc" 0
+  eq "$(mutating_calls)" "" "apply never recreates"
+  before=$(cat "$DOCKER_FAKE_STATE")
+  m bootstrap packages upgrade --dry-run
+  eq "$rc" 0
+  has "$out" "would recreate study-anki-1 (stopped) from the changed config of anki"
+  eq "$(mutating_calls)" ""
+  eq "$(cat "$DOCKER_FAKE_STATE")" "$before"
+  m bootstrap packages upgrade
+  eq "$rc" 0
+  eq "$(mutations)" "docker compose up --no-start --no-deps anki" "only the stale service"
+  m bootstrap packages status
+  has "$out" "2/2 containers"
+  lacks "$out" "stale"
+  : >"$DOCKER_FAKE_LOG"
+  m bootstrap packages upgrade
+  eq "$rc" 0
+  eq "$(mutating_calls)" "" "nothing stale, nothing to do"
+  finish
+}
+
+case_upgrade_skips_a_running_stale_container() {
+  stack
+  create anki quiz
+  set_state study-anki-1 running
+  edit anki
+  config college
+  m bootstrap packages upgrade
+  eq "$rc" 0
+  has "$out" "skipping study-anki-1: it is running"
+  eq "$(mutating_calls)" ""
+  eq "$(containers)" $'study-anki-1 running college\nstudy-quiz-1 created college'
+  finish
+}
+
+# Sablier starts the container after the listing: the state read right before acting sees it.
+case_upgrade_rechecks_state_before_acting() {
+  stack
+  create anki quiz
+  edit anki
+  config college
+  DOCKER_FAKE_WAKE=study-anki-1 m bootstrap packages upgrade
+  eq "$rc" 0
+  has "$out" "skipping study-anki-1: it is running"
+  has "$(calls)" "docker inspect --format {{.State.Status}} study-anki-1"
+  eq "$(mutating_calls)" ""
+  eq "$(containers)" $'study-anki-1 running college\nstudy-quiz-1 created college'
+  finish
+}
+
 case_subset_on_the_command_line() {
   stack
   config college household
@@ -169,6 +275,8 @@ case_stack_secrets_come_from_fnox() {
   m bootstrap packages apply
   eq "$rc" 0
   has "$(calls)" "$PROJECT| fnox docker compose config --format json"
+  has "$(calls)" "$PROJECT| fnox docker compose config --hash *"
+  lacks "$(calls)" "| docker compose"
   eq "$(mutating_calls)" "$PROJECT| fnox docker compose up --no-start --no-deps anki quiz"
   finish
 }
@@ -188,14 +296,28 @@ case_dry_run_changes_nothing() {
 
 case_status_changes_nothing() {
   stack
-  add_container study-anki-1 college running
+  create anki
+  set_state study-anki-1 running
   config college household
   before=$(cat "$DOCKER_FAKE_STATE")
   m bootstrap packages status
   eq "$rc" 0
   eq "$(mutating_calls)" ""
-  eq "$(calls | grep -c .)" 1 "one docker ps for the whole batch"
+  eq "$(calls | grep -c .)" 3 "compose config, config --hash and one docker ps for the whole batch"
   eq "$(cat "$DOCKER_FAKE_STATE")" "$before"
+  finish
+}
+
+# Outside any compose project there is nothing to compare with: any container with the labels counts.
+case_status_outside_a_project_counts_by_label() {
+  add_container other-anki-1 other college exited
+  config college household
+  m bootstrap packages status
+  eq "$rc" 0
+  has "$out" "1 container by label; no compose file here"
+  has "$out" "household"
+  has "$out" "missing"
+  eq "$(calls | grep -c .)" 1
   finish
 }
 
@@ -231,18 +353,6 @@ case_failing_create_is_reported() {
   finish
 }
 
-case_upgrade_changes_nothing() {
-  stack
-  add_container study-anki-1 college running
-  config college
-  m bootstrap packages upgrade
-  eq "$rc" 0
-  has "$out" "nothing to upgrade"
-  eq "$(mutating_calls)" ""
-  eq "$(containers)" "study-anki-1 running college"
-  finish
-}
-
 case_pinned_version_is_skipped() {
   stack
   printf '[bootstrap.packages]\n"sablier:college" = "2"\n' >"$PROJECT/mise.toml"
@@ -255,13 +365,12 @@ case_pinned_version_is_skipped() {
 
 case_prune_removes_only_that_group() {
   stack
-  add_container hand-made-1 media exited # created by hand, before mise
-  add_container web-1 - running          # not a Sablier container at all
-  config college household media
+  add_container hand-made-1 other media exited # created by hand, before mise
+  add_container web-1 other - running          # not a Sablier container at all
+  config college household
   m bootstrap packages apply
   eq "$rc" 0
-  set_state study-anki-1 running # Sablier woke it
-  # Drop college and media; prune is the only thing that may remove containers.
+  # Drop college; prune is the only thing that may remove containers.
   config household
   m bootstrap packages prune --manager sablier --dry-run
   eq "$rc" 0
@@ -270,8 +379,64 @@ case_prune_removes_only_that_group() {
   m bootstrap packages prune --manager sablier
   eq "$rc" 0
   # By container name, so wherever prune runs: the stack's compose file is not needed.
-  eq "$(mutating_calls | sed 's/^[^|]*| //')" $'docker stop study-anki-1 study-quiz-1\ndocker rm study-anki-1 study-quiz-1'
+  eq "$(mutations)" "docker rm study-anki-1 study-quiz-1"
   eq "$(containers)" $'hand-made-1 exited media\nstudy-notes-1 created household\nweb-1 running -'
+  finish
+}
+
+# Prune never stops a container: a group with one running is left whole, and the next prune retries.
+case_prune_skips_a_running_group_and_retries() {
+  stack
+  config college
+  m bootstrap packages apply
+  eq "$rc" 0
+  set_state study-anki-1 running # Sablier woke it
+  config
+  : >"$DOCKER_FAKE_LOG"
+  m bootstrap packages prune --manager sablier
+  has "$out" "skipping group college: study-anki-1 is running"
+  eq "$(mutating_calls)" ""
+  eq "$(containers)" $'study-anki-1 running college\nstudy-quiz-1 created college'
+  set_state study-anki-1 exited # Sablier stopped it
+  m bootstrap packages prune --manager sablier
+  eq "$rc" 0
+  eq "$(mutations)" "docker rm study-anki-1 study-quiz-1"
+  eq "$(containers)" ""
+  finish
+}
+
+# Prune from outside the stack: the stack's mise.toml no longer declares the group there.
+case_prune_from_outside_any_project() {
+  stack
+  config college
+  m bootstrap packages apply
+  eq "$rc" 0
+  mkdir -p "$c/elsewhere" && cd "$c/elsewhere" || die "no elsewhere dir"
+  rm "$PROJECT/mise.toml"
+  : >"$DOCKER_FAKE_LOG"
+  m bootstrap packages prune --manager sablier
+  eq "$rc" 0
+  eq "$(mutations)" "docker rm study-anki-1 study-quiz-1"
+  finish
+}
+
+# Retiring a group: its services leave the compose file and the declaration leaves mise.toml.
+# The project no longer defines it, so its containers are found by label and prune still removes them.
+case_prune_after_the_group_left_the_compose_file() {
+  stack
+  config college household
+  m bootstrap packages apply
+  eq "$rc" 0
+  jq 'del(.services.anki, .services.quiz)' "$PROJECT/compose.yml" >"$PROJECT/compose.new" &&
+    mv "$PROJECT/compose.new" "$PROJECT/compose.yml"
+  config household
+  m bootstrap packages status
+  lacks "$out" "college"
+  : >"$DOCKER_FAKE_LOG"
+  m bootstrap packages prune --manager sablier
+  eq "$rc" 0
+  eq "$(mutations)" "docker rm study-anki-1 study-quiz-1"
+  eq "$(containers)" "study-notes-1 created household"
   finish
 }
 
