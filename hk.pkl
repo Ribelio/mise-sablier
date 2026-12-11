@@ -1,0 +1,34 @@
+amends "package://github.com/jdx/hk/releases/download/v2.2.0/hk@2.2.0#/Config.pkl"
+
+local lintSteps = new Mapping<String, Step> {
+  ["lua-check"] {
+    glob = List("**/*.lua", ".luarc.json")
+    // Whole-workspace run: LuaLS resolves require() and the types/ library across files.
+    check = "lua-language-server --check . --checklevel=Warning 2>&1 | tee /dev/stderr | grep -q 'no problems found'"
+  }
+  ["selene"] {
+    glob = List("**/*.lua")
+    // types/ holds the upstream LuaCATS stubs verbatim; their unused locals are the type declarations.
+    exclude = List("types/**")
+    check = "selene {{files}}"
+  }
+  ["stylua"] {
+    glob = List("**/*.lua")
+    check = "stylua --check {{files}}"
+    fix = "stylua {{files}}"
+  }
+}
+
+hooks {
+  ["pre-commit"] {
+    fix = true
+    steps = lintSteps
+  }
+  ["check"] {
+    steps = lintSteps
+  }
+  ["fix"] {
+    fix = true
+    steps = lintSteps
+  }
+}

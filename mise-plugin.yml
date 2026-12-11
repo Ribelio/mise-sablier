@@ -1,0 +1,17 @@
+---
+base: lua51
+globals:
+  # Hooks and metadata are defined on PLUGIN, so its fields are writable.
+  PLUGIN:
+    any: true
+  RUNTIME:
+    any: true
+  OS_TYPE:
+    property: read-only
+  ARCH_TYPE:
+    property: read-only
+  # mise replaces print: it logs at info level to stderr as `mise [plugin] ...`.
+  print:
+    args:
+      - required: false
+        type: ...

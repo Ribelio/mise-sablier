@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# A fake `docker` for the test suite. State is a JSON file ($DOCKER_FAKE_STATE) holding the
+# containers; every call is appended to $DOCKER_FAKE_LOG as "<cwd>| docker <args>", written
+# "<cwd>| fnox docker <args>" when it runs under the fake fnox. It knows only the calls the
+# plugin may make and exits 2 on anything else.
+set -u
+state=${DOCKER_FAKE_STATE:?DOCKER_FAKE_STATE not set}
+log=${DOCKER_FAKE_LOG:?DOCKER_FAKE_LOG not set}
+printf '%s| %sdocker %s\n' "$PWD" "${FNOX_FAKE_SECRETS:+fnox }" "$*" >>"$log"
+
+die() {
+  echo "$*" >&2
+  exit "${2:-1}"
+}
+mutate() {
+  local tmp
+  tmp=$(mktemp "$state.XXXXXX") && jq "$@" "$state" >"$tmp" && mv "$tmp" "$state"
+}
+exists() { jq -e --arg n "$1" '.containers[] | select(.name == $n)' "$state" >/dev/null; }
+
+# The tests write compose.yml as JSON, which is valid YAML, already in `config --format json` shape.
+load_compose() {
+  [ -f compose.yml ] || die "no configuration file provided: not found"
+  # Real compose interpolates the whole file for every subcommand; these stacks' secrets come from fnox.
+  if [ -f fnox.toml ] && [ -z "${FNOX_FAKE_SECRETS:-}" ]; then
+    die "error while interpolating services: required variable SECRET is missing a value"
+  fi
+}
+
+case $* in
+'ps -a --filter label=sablier.enable=true --format {{.Label "sablier.group"}}')
+  jq -r '.containers[] | select(.labels["sablier.enable"] == "true") | .labels["sablier.group"] // ""' "$state"
+  ;;
+'ps -a --filter label=sablier.enable=true --filter label=sablier.group='*' --format {{.Names}}')
+  group=${6#label=sablier.group=}
+  jq -r --arg g "$group" \
+    '.containers[] | select(.labels["sablier.enable"] == "true" and .labels["sablier.group"] == $g) | .name' "$state"
+  ;;
+'stop '*)
+  shift
+  for n in "$@"; do
+    exists "$n" || die "Error response from daemon: No such container: $n"
+    mutate --arg n "$n" '.containers |= map(if .name == $n then .state = "exited" else . end)'
+    echo "$n"
+  done
+  ;;
+'rm '*)
+  shift
+  for n in "$@"; do
+    exists "$n" || die "Error response from daemon: No such container: $n"
+    jq -e --arg n "$n" '.containers[] | select(.name == $n and .state == "running")' "$state" >/dev/null &&
+      die "Error response from daemon: cannot remove container $n: container is running"
+    mutate --arg n "$n" '.containers |= map(select(.name != $n))'
+    echo "$n"
+  done
+  ;;
+'compose config --format json')
+  load_compose
+  echo 'WARN[0000] a warning on stderr, as real compose prints' >&2
+  cat compose.yml
+  ;;
+'compose up --no-start --no-deps '*)
+  load_compose
+  [ -z "${DOCKER_FAKE_FAIL_UP:-}" ] || die "Error response from daemon: simulated failure"
+  shift 4
+  project=$(jq -r '.name' compose.yml)
+  for s in "$@"; do
+    jq -e --arg s "$s" '.services[$s]' compose.yml >/dev/null || die "no such service: $s"
+    exists "$project-$s-1" && continue
+    mutate --arg n "$project-$s-1" --argjson l "$(jq --arg s "$s" '.services[$s].labels // {}' compose.yml)" \
+      '.containers += [{name: $n, labels: $l, state: "created"}]'
+  done
+  ;;
+*) die "fake docker: unsupported: $*" 2 ;;
+esac

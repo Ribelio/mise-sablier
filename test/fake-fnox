@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# A fake `fnox` for the test suite: `fnox exec -- CMD...` runs CMD with FNOX_FAKE_SECRETS set,
+# as the real one runs it with the secrets of the fnox.toml in its working directory.
+set -u
+{ [ "${1:-}" = exec ] && [ "${2:-}" = -- ]; } || {
+  echo "fake fnox: unsupported: $*" >&2
+  exit 2
+}
+[ -f fnox.toml ] || {
+  echo "fake fnox: no fnox.toml in $PWD" >&2
+  exit 1
+}
+shift 2
+FNOX_FAKE_SECRETS=1 exec "$@"

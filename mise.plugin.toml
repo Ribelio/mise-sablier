@@ -1,0 +1,5 @@
+[package-manager]
+# fnox runs only for a stack with a fnox.toml, but the contract wants every program a hook may run.
+requires = ["docker", "fnox"]
+supports_version_pins = false
+os = ["linux", "macos"]

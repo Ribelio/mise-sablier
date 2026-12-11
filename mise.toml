@@ -1,0 +1,15 @@
+[tools]
+stylua = "2.5.2"
+"aqua:Kampfkarren/selene" = "0.33.0"
+
+[tasks.test]
+description = "Run the isolated-mise suite against a fake docker and fnox"
+run = "test/run.sh"
+
+[tasks.check]
+description = "Lint and format-check the Lua, then run the suite"
+run = ["hk check --all", "test/run.sh"]
+
+[tasks.fix]
+description = "Format the Lua"
+run = "hk fix --all"
